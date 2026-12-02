@@ -6,6 +6,7 @@ from datetime import datetime
 from config import settings
 
 DB_FILE_ON_GITHUB = "db_backup.json"
+SITE_FILE_ON_GITHUB = "site_data.json"
 
 def get_github_headers():
     return {
@@ -17,7 +18,6 @@ def get_github_headers():
 # СИНХРОНИЗАЦИЯ С GITHUB
 # ==========================================
 def sync_from_github():
-    """Скачивает JSON с GitHub и заполняет локальную БД."""
     print("Синхронизация с GitHub (загрузка)...", flush=True)
     url = f"https://api.github.com/repos/{settings.github_repo}/contents/{DB_FILE_ON_GITHUB}"
     res = requests.get(url, headers=get_github_headers())
@@ -33,16 +33,13 @@ def sync_from_github():
         conn = sqlite3.connect(settings.db_path)
         c = conn.cursor()
         
-        # Очищаем текущие таблицы перед заливкой
         c.execute("DELETE FROM lessons")
         c.execute("DELETE FROM books")
         
-        # Восстанавливаем книги
         for b in data.get("books", []):
             c.execute("INSERT INTO books (id, title, author, slug) VALUES (?, ?, ?, ?)",
                       (b["id"], b["title"], b["author"], b["slug"]))
                       
-        # Восстанавливаем уроки
         for l in data.get("lessons", []):
             c.execute("INSERT INTO lessons (id, book_id, lesson_title, part, audio_url, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                       (l["id"], l["book_id"], l["lesson_title"], l["part"], l["audio_url"], l["created_at"]))
@@ -54,8 +51,7 @@ def sync_from_github():
         print(f"Ошибка при восстановлении БД: {e}", flush=True)
 
 def sync_to_github():
-    """Выгружает локальную БД в JSON и отправляет на GitHub."""
-    print("Синхронизация с GitHub (сохранение)...", flush=True)
+    print("Синхронизация с GitHub (сохранение БД)...", flush=True)
     conn = sqlite3.connect(settings.db_path)
     conn.row_factory = sqlite3.Row
     c = conn.cursor()
@@ -74,7 +70,6 @@ def sync_to_github():
     url = f"https://api.github.com/repos/{settings.github_repo}/contents/{DB_FILE_ON_GITHUB}"
     headers = get_github_headers()
     
-    # Получаем текущий SHA файла (он нужен для обновления)
     res = requests.get(url, headers=headers)
     sha = res.json().get('sha') if res.status_code == 200 else None
 
@@ -89,7 +84,61 @@ def sync_to_github():
     if put_res.status_code in [200, 201]:
         print("Резервная копия БД успешно сохранена на GitHub!", flush=True)
     else:
-        print(f"Ошибка сохранения на GitHub: {put_res.text}", flush=True)
+        print(f"Ошибка сохранения БД на GitHub: {put_res.text}", flush=True)
+
+def sync_site_json_to_github():
+    """Генерирует красивый JSON для сайта и отправляет на GitHub."""
+    print("Синхронизация с GitHub (сохранение JSON для сайта)...", flush=True)
+    conn = sqlite3.connect(settings.db_path)
+    conn.row_factory = sqlite3.Row
+    c = conn.cursor()
+    
+    c.execute("SELECT id, title, author, slug FROM books")
+    books = [dict(r) for r in c.fetchall()]
+    
+    c.execute("SELECT id, book_id, lesson_title, part, audio_url FROM lessons ORDER BY part")
+    lessons = [dict(r) for r in c.fetchall()]
+    conn.close()
+
+    site_data = {"books": {}}
+    for b in books:
+        site_data["books"][b["title"]] = {
+            "author": b["author"],
+            "slug": b["slug"],
+            "lessons": []
+        }
+        
+    for l in lessons:
+        book = next((b for b in books if b["id"] == l["book_id"]), None)
+        if book:
+            site_data["books"][book["title"]]["lessons"].append({
+                "id": l["id"],
+                "part": l["part"],
+                "title": l["lesson_title"],
+                "audio_url": l["audio_url"]
+            })
+
+    json_str = json.dumps(site_data, ensure_ascii=False, indent=2)
+    encoded_content = base64.b64encode(json_str.encode('utf-8')).decode('utf-8')
+
+    url = f"https://api.github.com/repos/{settings.github_repo}/contents/{SITE_FILE_ON_GITHUB}"
+    headers = get_github_headers()
+    
+    res = requests.get(url, headers=headers)
+    sha = res.json().get('sha') if res.status_code == 200 else None
+
+    payload = {
+        "message": "Auto-update site JSON from Bot",
+        "content": encoded_content
+    }
+    if sha:
+        payload["sha"] = sha
+
+    put_res = requests.put(url, headers=headers, json=payload)
+    if put_res.status_code in [200, 201]:
+        print("JSON для сайта успешно сохранен на GitHub!", flush=True)
+    else:
+        print(f"Ошибка сохранения JSON для сайта на GitHub: {put_res.text}", flush=True)
 
 # ==========================================
 # ОСНОВНЫЕ ФУНКЦИИ БД
@@ -119,7 +168,6 @@ def init_db():
     conn.commit()
     conn.close()
     
-    # При запуске восстанавливаем данные с GitHub
     sync_from_github()
 
 def get_or_create_book(title: str, author: str, slug: str) -> int:
@@ -135,8 +183,9 @@ def get_or_create_book(title: str, author: str, slug: str) -> int:
         book_id = c.lastrowid
     conn.commit()
     conn.close()
-    # Сохраняем изменения на GitHub
+    
     sync_to_github()
+    sync_site_json_to_github()
     return book_id
 
 def save_lesson(data: dict) -> int:
@@ -152,8 +201,9 @@ def save_lesson(data: dict) -> int:
     lesson_id = c.lastrowid
     conn.commit()
     conn.close()
-    # Сохраняем изменения на GitHub
+    
     sync_to_github()
+    sync_site_json_to_github()
     return lesson_id
 
 def update_audio_url(lesson_id: int, audio_url: str):
@@ -162,8 +212,9 @@ def update_audio_url(lesson_id: int, audio_url: str):
     c.execute("UPDATE lessons SET audio_url = ? WHERE id = ?", (audio_url, lesson_id))
     conn.commit()
     conn.close()
-    # Сохраняем изменения на GitHub
+    
     sync_to_github()
+    sync_site_json_to_github()
 
 def get_last_book() -> dict | None:
     conn = sqlite3.connect(settings.db_path)
@@ -181,9 +232,10 @@ def delete_lesson(lesson_id: int) -> bool:
     deleted = c.rowcount > 0
     conn.commit()
     conn.close()
+    
     if deleted:
-        # Сохраняем изменения на GitHub
         sync_to_github()
+        sync_site_json_to_github()
     return deleted
 
 def get_all_lessons() -> list:
@@ -200,8 +252,6 @@ def get_all_lessons() -> list:
     conn.close()
     return [dict(r) for r in rows]
 
-# ... твои старые функции ...
-
 def get_all_books():
     conn = sqlite3.connect(settings.db_path)
     c = conn.cursor()
@@ -216,7 +266,9 @@ def rename_book(book_id: int, new_title: str, new_author: str, new_slug: str):
     c.execute("UPDATE books SET title = ?, author = ?, slug = ? WHERE id = ?", (new_title, new_author, new_slug, book_id))
     conn.commit()
     conn.close()
+    
     sync_to_github()
+    sync_site_json_to_github()
 
 def move_lessons_to_book(source_book_id: int, target_book_id: int):
     conn = sqlite3.connect(settings.db_path)
@@ -225,7 +277,9 @@ def move_lessons_to_book(source_book_id: int, target_book_id: int):
     c.execute("DELETE FROM books WHERE id = ?", (source_book_id,))
     conn.commit()
     conn.close()
+    
     sync_to_github()
+    sync_site_json_to_github()
 
 def delete_book(book_id: int):
     conn = sqlite3.connect(settings.db_path)
@@ -234,4 +288,6 @@ def delete_book(book_id: int):
     c.execute("DELETE FROM books WHERE id = ?", (book_id,))
     conn.commit()
     conn.close()
+    
     sync_to_github()
+    sync_site_json_to_github()
